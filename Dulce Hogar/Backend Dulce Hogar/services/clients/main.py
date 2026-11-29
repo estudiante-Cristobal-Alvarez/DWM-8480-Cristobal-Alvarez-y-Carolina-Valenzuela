@@ -82,6 +82,11 @@ class ClienteRespuesta(BaseModel):
     direccion: str | None
 
 
+class ClienteBuscarPorCorreo(BaseModel):
+    correo: EmailStr
+
+
+
 # Verificar el servicio
 @app.get("/health")
 def health():
@@ -99,6 +104,34 @@ def obtener_clientes(
 ):
     return db.query(Cliente).all()
 
+
+@app.post(
+    "/clients/buscar-por-correo",
+    response_model=ClienteRespuesta
+)
+def buscar_cliente_por_correo(
+    datos: ClienteBuscarPorCorreo,
+    db: Session = Depends(obtener_db),
+    autorizado: bool = Depends(verificar_credencial_interna)
+):
+    correo_buscado = datos.correo.strip().casefold()
+
+    cliente = next(
+        (
+            item
+            for item in db.query(Cliente).all()
+            if item.correo.strip().casefold() == correo_buscado
+        ),
+        None
+    )
+
+    if cliente is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Cliente no encontrado"
+        )
+
+    return cliente
 
 
 # Consultar un cliente por ID

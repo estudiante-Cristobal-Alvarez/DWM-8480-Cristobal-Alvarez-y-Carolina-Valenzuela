@@ -87,7 +87,8 @@ def obtener_db():
 # Datos para registrar un pago
 class PagoCrear(BaseModel):
     pedido_id: int = Field(gt=0)
-    metodo_pago: Literal["efectivo", "transferencia", "tarjeta"]
+    metodo_pago: Literal["transferencia", "tarjeta"]
+
 
 
 # Datos para actualizar el estado de un pago
