@@ -288,6 +288,36 @@ async def obtener_pedido_autorizado(
 class Query:
 
     @strawberry.field
+    async def productos(self) -> List[ProductoType]:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{INVENTORY_URL}/products"
+                )
+
+        except httpx.RequestError as error:
+            logger.error(
+                "No se pudo conectar con Inventory Service: %s",
+                error
+            )
+            raise ValueError(
+                "Inventory Service no está disponible"
+            ) from error
+
+        if response.status_code != 200:
+            raise ValueError(
+                "Error al consultar el catálogo de productos"
+            )
+
+        data = response.json()
+
+        return [
+            ProductoType(**producto)
+            for producto in data["productos"]
+        ]
+
+
+    @strawberry.field
     async def pedido(
         self,
         info: Info,
@@ -395,9 +425,12 @@ app = FastAPI(
     title="Dulce Hogar - GraphQL Gateway"
 )
 
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "http://127.0.0.1:5500",
+        "http://localhost:5500",
         "http://127.0.0.1:8080",
         "http://localhost:8080"
     ],
@@ -405,6 +438,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"]
 )
+
 
 graphql_app = GraphQLRouter(schema, context_getter=obtener_contexto)
 

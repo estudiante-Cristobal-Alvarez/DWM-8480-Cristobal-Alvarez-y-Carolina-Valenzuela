@@ -35,20 +35,17 @@ CLIENTS_URL = os.getenv("CLIENTS_URL", "http://127.0.0.1:9003")
 
 CLIENTS_INTERNAL_SECRET = os.getenv("CLIENTS_INTERNAL_SECRET")
 
+
 def validar_cliente(cliente_id: int):
     """Verifica que el cliente exista en Clients Service."""
 
-    try:
-        respuesta = httpx.get(
-            f"{CLIENTS_URL}/clients/{cliente_id}",
-            timeout=5.0
+    if not CLIENTS_INTERNAL_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="La credencial interna de Clients no está configurada"
         )
-        if not CLIENTS_INTERNAL_SECRET:
-            raise HTTPException(
-                status_code=503,
-                detail="La credencial interna de Clients no está configurada"
-            )
 
+    try:
         respuesta = httpx.get(
             f"{CLIENTS_URL}/clients/{cliente_id}",
             headers={
@@ -56,7 +53,6 @@ def validar_cliente(cliente_id: int):
             },
             timeout=5.0
         )
-
 
     except httpx.RequestError:
         raise HTTPException(
@@ -77,6 +73,7 @@ def validar_cliente(cliente_id: int):
         )
 
     return respuesta.json()
+
 
 
 # Datos necesarios para registrar un pedido y su pago 
