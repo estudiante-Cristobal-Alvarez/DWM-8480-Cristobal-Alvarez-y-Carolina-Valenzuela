@@ -5,7 +5,7 @@ import secrets
 
 from fastapi import FastAPI, Depends, HTTPException, Header
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 from typing import Literal
 
 from .database import SessionLocal, engine, Base
@@ -13,11 +13,64 @@ from .models import Pedido, DetallePedido
 from services.orders.grpc_client import consultar_stock_con_grpc
 
 
-app = FastAPI(
-    title="Dulce Hogar - Orders Service",
-    description="Microservicio de gestión de pedidos y pagos mediante gRPC y FastAPI",
-    version="1.0.0"
+from contextlib import asynccontextmanager
+
+from .conexiones_operacion import crear_conexiones_operacion
+import logging
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+from .clients_client import (
+    validar_cliente as validar_cliente_coordinado,
 )
+from .coordinador_pedido import ejecutar_creacion_pedido
+from .idempotencia import (
+    SolicitudInvalida,
+    ConflictoIdempotencia,
+)
+from .bloqueo_operacion import OperacionEnProceso
+from .clients_client import (
+    ErrorClients,
+    ClientsNoConfigurado,
+    ClientsNoDisponible,
+    RespuestaClientsInvalida,
+)
+from .inventory_client import (
+    ErrorInventory,
+    InventoryNoConfigurado,
+    InventoryNoDisponible,
+    RespuestaInventoryInvalida,
+)
+from .coordinador_pedido import (
+    ReservaPendienteReconciliacion,
+    CompensacionPendienteReconciliacion,
+)
+from .estado_operacion import ErrorEstadoOperacion
+from sqlalchemy.exc import SQLAlchemyError
+
+
+@asynccontextmanager
+async def lifespan(aplicacion: FastAPI):
+    aplicacion.state.recursos_operacion = None
+
+    if engine.url.get_backend_name() == "postgresql":
+        recursos = crear_conexiones_operacion(engine.url)
+        aplicacion.state.recursos_operacion = recursos
+    else:
+        recursos = None
+
+    try:
+        yield
+    finally:
+        try:
+            if recursos is not None:
+                recursos.cerrar()
+        finally:
+            aplicacion.state.recursos_operacion = None
+
+
+app = FastAPI(title='Dulce Hogar - Orders Service', description='Microservicio de gestión de pedidos y pagos mediante gRPC y FastAPI', version='1.0.0', lifespan=lifespan)
 
 Base.metadata.create_all(bind=engine)
 
@@ -78,23 +131,66 @@ def validar_cliente(cliente_id: int):
 
 # Datos necesarios para registrar un pedido y su pago 
 class ProductoPedido(BaseModel):
-    producto_id: int = Field(gt=0)
-    cantidad: int = Field(gt=0)
+    model_config = ConfigDict(extra="forbid")
+
+    producto_id: int = Field(
+        strict=True, gt=0, le=2147483647
+    )
+    cantidad: int = Field(
+        strict=True, gt=0, le=2147483647
+    )
 
 
 class PedidoCrear(BaseModel):
-    cliente_id: int = Field(gt=0)
-    productos: list[ProductoPedido] = Field(min_length=1)
-    metodo_pago: str = Field(..., description="Método de pago del pedido: tarjeta o transferencia")
+    model_config = ConfigDict(extra="forbid")
+
+    cliente_id: int = Field(
+        strict=True, gt=0, le=2147483647
+    )
+    productos: list[ProductoPedido] = Field(
+        min_length=1, max_length=20
+    )
+    metodo_pago: Literal["tarjeta", "transferencia"]
 
 
 class PedidoEstado(BaseModel):
-    estado: Literal["confirmado", "cancelado"]
+    model_config = ConfigDict(extra="forbid")
+
+    estado: Literal["cancelado"]
 
 
 class PedidoPagoEstado(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     estado_pago: Literal["aprobado", "rechazado"]
-    codigo_transaccion: str | None = None
+
+    codigo_transaccion: str | None = Field(
+        default=None,
+        strict=True,
+        min_length=1,
+        max_length=100,
+        pattern=r"^[A-Za-z0-9_-]+$"
+    )
+
+    @model_validator(mode="after")
+    def validar_codigo_transaccion(self):
+        if (
+            self.estado_pago == "aprobado"
+            and self.codigo_transaccion is None
+        ):
+            raise ValueError(
+                "Se requiere codigo_transaccion para aprobar el pago."
+            )
+
+        if (
+            self.estado_pago == "rechazado"
+            and self.codigo_transaccion is not None
+        ):
+            raise ValueError(
+                "El rechazo no admite codigo_transaccion."
+            )
+
+        return self
 
 
 def verificar_payments(
@@ -201,188 +297,523 @@ def obtener_pedido(
 @app.post("/orders", status_code=201)
 def crear_pedido(
     pedido: PedidoCrear,
-    db: Session = Depends(obtener_db),
-    _: None = Depends(verificar_orders_interno)
+    request: Request,
+    clave_idempotencia: str = Header(
+        ...,
+        alias="Idempotency-Key",
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    ),
+    _: None = Depends(verificar_orders_interno),
 ):
-    # Validar tarjeta o transferencia
-    metodos_validos = ["tarjeta", "transferencia"]
-    if pedido.metodo_pago.lower() not in metodos_validos:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Método de pago inválido. Solo se aceptan pagos online: {metodos_validos}"
-        )
-
-    # Limitar la cantidad de productos por pedido
-    MAX_PRODUCTOS_POR_PEDIDO = 20
-
-    if not 1 <= len(pedido.productos) <= MAX_PRODUCTOS_POR_PEDIDO:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-            f"El pedido debe contener entre 1 y "
-            f"{MAX_PRODUCTOS_POR_PEDIDO} productos"
-            )
-        )
-    
-    # Verificar que el cliente exista antes de consultar Inventory
-    validar_cliente(pedido.cliente_id)
-    detalles_calculados = []
-    total_pedido = 0
-
-    # Consultar los productos y validar stock en Inventory utilizando gRPC (Se reemplaza HTTP por gRPC)
-    for item in pedido.productos:
-        resultado_stock = consultar_stock_con_grpc(
-            product_id=item.producto_id,
-            cantidad=item.cantidad
-        )
-
-        if not resultado_stock["disponible"]:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Producto {item.producto_id} no disponible: {resultado_stock['mensaje']}"
-            )
-
-        precio = resultado_stock["precio_unitario"]
-        subtotal = precio * item.cantidad
-        total_pedido += subtotal
-
-        detalles_calculados.append({
-            "producto_id": item.producto_id,
-            "cantidad": item.cantidad,
-            "precio_unitario": precio,
-            "subtotal": subtotal
-        })
-
-    # Guardar el pedido y sus detalles
-    estado_pago_inicial = "pendiente"
-    
-    # Todavia no existe una transacción de pago que se haya confirmado
-    codigo_tx = None
-
-    nuevo_pedido = Pedido(
-        cliente_id=pedido.cliente_id,
-        estado="pendiente",
-        total=total_pedido,
-        metodo_pago=pedido.metodo_pago.lower(),
-        estado_pago=estado_pago_inicial,
-        codigo_transaccion=codigo_tx
+    recursos = getattr(
+        request.app.state,
+        "recursos_operacion",
+        None,
     )
 
+    if recursos is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Coordinador de pedidos no disponible."
+        )
+
+    productos = [
+        producto.model_dump()
+        for producto in pedido.productos
+    ]
+
     try:
-        db.add(nuevo_pedido)
-        db.flush()
+        resultado = ejecutar_creacion_pedido(
+            recursos=recursos,
+            cliente_id=pedido.cliente_id,
+            clave_idempotencia=clave_idempotencia,
+            metodo_pago=pedido.metodo_pago,
+            productos=productos,
+            validar_cliente=validar_cliente_coordinado,
+        )
 
-        for detalle in detalles_calculados:
-            nuevo_detalle = DetallePedido(
-                pedido_id=nuevo_pedido.id,
-                **detalle
+        codigo = resultado["codigo_resultado"]
+        contenido = resultado["resultado"]
+
+        if type(codigo) is not int:
+            raise RuntimeError("Codigo de resultado invalido.")
+
+        if not isinstance(contenido, dict):
+            raise RuntimeError("Resultado persistido invalido.")
+
+        estado = resultado["estado"]
+
+        if estado == "completada":
+            if codigo != 201:
+                raise RuntimeError("Codigo de creacion invalido.")
+
+        elif estado in {"rechazada", "compensada"}:
+            if not 400 <= codigo <= 599:
+                raise RuntimeError("Codigo de rechazo invalido.")
+
+        else:
+            raise RuntimeError("Resultado no terminal.")
+
+        return JSONResponse(
+            status_code=codigo,
+            content=contenido,
+        )
+
+    except Exception as error:
+        respuesta = traducir_error_creacion_pedido(error)
+
+        if respuesta.status_code >= 500:
+            logging.getLogger(__name__).warning(
+                "Error tecnico al crear pedido: %s",
+                type(error).__name__,
             )
-            db.add(nuevo_detalle)
 
-        db.commit()
-        db.refresh(nuevo_pedido)
-
-    except Exception:
-        db.rollback()
-        raise
-
-    return {
-        "mensaje": "Pedido creado exitosamente utilizando comunicación gRPC con Inventory",
-        "pedido": {
-            "id": nuevo_pedido.id,
-            "cliente_id": nuevo_pedido.cliente_id,
-            "estado": nuevo_pedido.estado,
-            "total": nuevo_pedido.total,
-            "metodo_pago": nuevo_pedido.metodo_pago,
-            "estado_pago": nuevo_pedido.estado_pago,
-            "codigo_transaccion": nuevo_pedido.codigo_transaccion,
-            "detalles": detalles_calculados
-        }
-    }
+        raise respuesta from None
 
 
 @app.patch("/orders/{order_id}/estado")
 def actualizar_estado_pedido(
     order_id: int,
     datos: PedidoEstado,
-    db: Session = Depends(obtener_db),
+    request: Request,
     _: None = Depends(verificar_orders_interno)
 ):
-    pedido = db.query(Pedido).filter(
-        Pedido.id == order_id
-    ).first()
+    from .coordinador_pedido import ejecutar_decision_comercial
 
-    if pedido is None:
+    recursos = getattr(
+        request.app.state,
+        "recursos_operacion",
+        None,
+    )
+
+    if recursos is None:
         raise HTTPException(
-            status_code=404,
-            detail="Pedido no encontrado"
+            status_code=503,
+            detail="Coordinador comercial no disponible."
         )
 
-    if pedido.estado != "pendiente":
-        raise HTTPException(
-            status_code=409,
-            detail="Solo se pueden modificar pedidos pendientes"
+    accion = "cancelar_pedido"
+
+    try:
+        resultado = ejecutar_decision_comercial(
+            recursos=recursos,
+            pedido_id=order_id,
+            accion=accion,
+            codigo_transaccion=None,
         )
 
-    pedido.estado = datos.estado
+        if not isinstance(resultado, dict):
+            raise RuntimeError("Decision comercial invalida.")
 
-    db.commit()
-    db.refresh(pedido)
+        if resultado.get("estado") != "completada":
+            raise RuntimeError("Decision comercial no terminal.")
 
-    return {
-        "mensaje": "Estado actualizado correctamente",
-        "pedido": {
-            "id": pedido.id,
-            "cliente_id": pedido.cliente_id,
-            "estado": pedido.estado,
-            "total": pedido.total,
-            "estado_pago": pedido.estado_pago,
-        }
-    }
+        codigo = resultado.get("codigo_resultado")
+        contenido = resultado.get("resultado")
+
+        if type(codigo) is not int or codigo != 200:
+            raise RuntimeError("Codigo comercial invalido.")
+
+        if not isinstance(contenido, dict) or not contenido:
+            raise RuntimeError("Resultado comercial invalido.")
+
+        return JSONResponse(
+            status_code=codigo,
+            content=contenido,
+        )
+
+    except Exception as error:
+        respuesta = traducir_error_decision_comercial(error)
+
+        if respuesta.status_code >= 500:
+            logging.getLogger(__name__).warning(
+                "Error tecnico en decision comercial: %s",
+                type(error).__name__,
+            )
+
+        raise respuesta from None
 
 @app.patch("/orders/{order_id}/pago")
 def actualizar_pago_pedido(
     order_id: int,
     datos: PedidoPagoEstado,
-    db: Session = Depends(obtener_db),
+    request: Request,
     _: None = Depends(verificar_payments)
 ):
-    pedido = db.query(Pedido).filter(
-        Pedido.id == order_id
-    ).first()
+    from .coordinador_pedido import ejecutar_decision_comercial
 
-    if pedido is None:
+    recursos = getattr(
+        request.app.state,
+        "recursos_operacion",
+        None,
+    )
+
+    if recursos is None:
         raise HTTPException(
-            status_code=404,
-            detail="Pedido no encontrado"
+            status_code=503,
+            detail="Coordinador comercial no disponible."
         )
 
-    if pedido.estado_pago != "pendiente":
-        raise HTTPException(
+    accion = (
+        "aprobar_pago"
+        if datos.estado_pago == "aprobado"
+        else "rechazar_pago"
+    )
+
+    try:
+        resultado = ejecutar_decision_comercial(
+            recursos=recursos,
+            pedido_id=order_id,
+            accion=accion,
+            codigo_transaccion=datos.codigo_transaccion,
+        )
+
+        if not isinstance(resultado, dict):
+            raise RuntimeError("Decision comercial invalida.")
+
+        if resultado.get("estado") != "completada":
+            raise RuntimeError("Decision comercial no terminal.")
+
+        codigo = resultado.get("codigo_resultado")
+        contenido = resultado.get("resultado")
+
+        if type(codigo) is not int or codigo != 200:
+            raise RuntimeError("Codigo comercial invalido.")
+
+        if not isinstance(contenido, dict) or not contenido:
+            raise RuntimeError("Resultado comercial invalido.")
+
+        return JSONResponse(
+            status_code=codigo,
+            content=contenido,
+        )
+
+    except Exception as error:
+        respuesta = traducir_error_decision_comercial(error)
+
+        if respuesta.status_code >= 500:
+            logging.getLogger(__name__).warning(
+                "Error tecnico en decision comercial: %s",
+                type(error).__name__,
+            )
+
+        raise respuesta from None
+
+def traducir_error_creacion_pedido(error):
+    if isinstance(error, SolicitudInvalida):
+        return HTTPException(
+            status_code=422,
+            detail="Solicitud de pedido invalida."
+        )
+
+    if isinstance(error, ConflictoIdempotencia):
+        return HTTPException(
             status_code=409,
-            detail="El pedido ya tiene un pago procesado"
+            detail="Clave de idempotencia utilizada con otros datos."
         )
 
-    if datos.estado_pago == "aprobado" and not datos.codigo_transaccion:
+    if isinstance(error, OperacionEnProceso):
+        return HTTPException(
+            status_code=409,
+            detail="La operacion se encuentra en procesamiento.",
+            headers={"Retry-After": "1"}
+        )
+
+    if isinstance(
+        error,
+        (ClientsNoConfigurado, ClientsNoDisponible)
+    ):
+        return HTTPException(
+            status_code=503,
+            detail="Servicio de clientes no disponible."
+        )
+
+    if isinstance(error, ErrorClients):
+        return HTTPException(
+            status_code=502,
+            detail="Respuesta invalida del servicio de clientes."
+        )
+
+    if isinstance(
+        error,
+        (InventoryNoConfigurado, InventoryNoDisponible)
+    ):
+        return HTTPException(
+            status_code=503,
+            detail="Servicio de inventario no disponible."
+        )
+
+    if isinstance(error, ErrorInventory):
+        return HTTPException(
+            status_code=502,
+            detail="Respuesta invalida del servicio de inventario."
+        )
+
+    if isinstance(
+        error,
+        (
+            ReservaPendienteReconciliacion,
+            CompensacionPendienteReconciliacion,
+        )
+    ):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "mensaje": "Operacion pendiente de reconciliacion.",
+                "identificador_operacion": error.identificador_operacion,
+            },
+            headers={"Retry-After": "2"}
+        )
+
+    if isinstance(
+        error,
+        (ErrorEstadoOperacion, SQLAlchemyError)
+    ):
+        return HTTPException(
+            status_code=500,
+            detail="Error interno al procesar el pedido."
+        )
+
+    return HTTPException(
+        status_code=500,
+        detail="Error interno al procesar el pedido."
+    )
+
+
+def traducir_error_decision_comercial(error):
+    from .idempotencia_comercial import (
+        SolicitudComercialInvalida,
+        ConflictoIdempotenciaComercial,
+    )
+
+    from .estado_comercial import (
+        ErrorEstadoComercial,
+        ConflictoEstadoComercial,
+        ResultadoComercialInvalido,
+    )
+
+    from .persistencia_comercial import (
+        PedidoComercialNoEncontrado,
+        PedidoSinReservaVerificable,
+    )
+
+    from .integridad_comercial import (
+        IntegridadComercialInvalida,
+    )
+
+    from .integridad_reserva import (
+        IntegridadReservaInvalida,
+    )
+
+    from .coordinador_pedido import (
+        DecisionComercialPendienteReconciliacion,
+    )
+
+    if isinstance(
+        error,
+        SolicitudComercialInvalida
+    ):
+        return HTTPException(
+            status_code=422,
+            detail="Solicitud comercial invalida."
+        )
+
+    if isinstance(
+        error,
+        PedidoComercialNoEncontrado
+    ):
+        return HTTPException(
+            status_code=404,
+            detail="Pedido no encontrado."
+        )
+
+    if isinstance(
+        error,
+        PedidoSinReservaVerificable
+    ):
+        return HTTPException(
+            status_code=409,
+            detail="El pedido no tiene una reserva verificable."
+        )
+
+    if isinstance(
+        error,
+        ConflictoIdempotenciaComercial
+    ):
+        return HTTPException(
+            status_code=409,
+            detail="El pedido tiene otra decision comercial."
+        )
+
+    if isinstance(
+        error,
+        OperacionEnProceso
+    ):
+        return HTTPException(
+            status_code=409,
+            detail="La operacion se encuentra en procesamiento.",
+            headers={"Retry-After": "1"}
+        )
+
+    if isinstance(
+        error,
+        DecisionComercialPendienteReconciliacion
+    ):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "mensaje": (
+                    "Decision comercial pendiente "
+                    "de reconciliacion."
+                ),
+                "pedido_id": error.pedido_id,
+                "identificador_operacion": (
+                    error.identificador_operacion
+                ),
+            },
+            headers={"Retry-After": "2"}
+        )
+
+    if isinstance(
+        error,
+        ConflictoEstadoComercial
+    ):
+        return HTTPException(
+            status_code=409,
+            detail="Estado comercial incompatible."
+        )
+
+    if isinstance(
+        error,
+        (InventoryNoConfigurado, InventoryNoDisponible)
+    ):
+        return HTTPException(
+            status_code=503,
+            detail="Servicio de inventario no disponible."
+        )
+
+    if isinstance(
+        error,
+        (ErrorInventory, IntegridadReservaInvalida)
+    ):
+        return HTTPException(
+            status_code=502,
+            detail="Respuesta invalida del servicio de inventario."
+        )
+
+    if isinstance(
+        error,
+        (
+            IntegridadComercialInvalida,
+            ResultadoComercialInvalido,
+            ErrorEstadoComercial,
+            ErrorEstadoOperacion,
+            SQLAlchemyError,
+        )
+    ):
+        return HTTPException(
+            status_code=500,
+            detail="Error interno al procesar la decision comercial."
+        )
+
+    return HTTPException(
+        status_code=500,
+        detail="Error interno al procesar la decision comercial."
+    )
+
+@app.get("/orders/{order_id}/payment-eligibility")
+def verificar_elegibilidad_pago(
+    order_id: int,
+    db: Session = Depends(obtener_db),
+    _: None = Depends(verificar_orders_interno)
+):
+    from .integridad_comercial import (
+        obtener_integridad_pedido_pendiente
+    )
+    from .persistencia_comercial import (
+        obtener_decision_bloqueada
+    )
+    from .inventory_client import (
+        consultar_reserva,
+        RechazoInventory
+    )
+    from .integridad_reserva import (
+        validar_integridad_reserva
+    )
+    from .coordinador_pedido import (
+        adaptar_consulta_comercial
+    )
+
+    if type(order_id) is not int or not 1 <= order_id <= 2147483647:
         raise HTTPException(
             status_code=422,
-            detail="Se requiere codigo_transaccion para aprobar el pago"
+            detail="Identificador de pedido invalido"
         )
 
-    pedido.estado_pago = datos.estado_pago
-    pedido.codigo_transaccion = datos.codigo_transaccion
+    try:
+        with db.begin():
+            contexto = obtener_integridad_pedido_pendiente(
+                db,
+                order_id
+            )
 
-    db.commit()
-    db.refresh(pedido)
+            decision = obtener_decision_bloqueada(
+                db,
+                order_id
+            )
 
-    return {
-        "mensaje": "Estado de pago actualizado correctamente",
-        "pedido": {
-            "id": pedido.id,
-            "cliente_id": pedido.cliente_id,
-            "estado": pedido.estado,
-            "total": pedido.total,
-            "estado_pago": pedido.estado_pago,
-            "codigo_transaccion": pedido.codigo_transaccion
-        }
-    }
+            if decision is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="El pedido tiene una decision comercial existente"
+                )
+
+            respuesta = consultar_reserva(
+                contexto["identificador_operacion"],
+                contexto["productos"]
+            )
+
+            respuesta_adaptada = adaptar_consulta_comercial(
+                respuesta
+            )
+
+            reserva = validar_integridad_reserva(
+                contexto,
+                respuesta_adaptada
+            )
+
+            if reserva["estado_reserva"] != "activa":
+                raise HTTPException(
+                    status_code=409,
+                    detail="El pedido no tiene una reserva activa"
+                )
+
+            resultado = {
+                "id": contexto["pedido_id"],
+                "cliente_id": contexto["cliente_id"],
+                "total": contexto["total"],
+                "metodo_pago": contexto["metodo_pago"],
+                "estado": "pendiente",
+                "estado_pago": "pendiente",
+                "codigo_transaccion": None,
+                "elegible_pago": True
+            }
+
+        return resultado
+
+    except HTTPException:
+        raise
+
+    except RechazoInventory as error:
+        if error.codigo == 404:
+            raise HTTPException(
+                status_code=409,
+                detail="Reserva no encontrada"
+            ) from None
+
+        raise traducir_error_decision_comercial(error) from None
+
+    except Exception as error:
+        raise traducir_error_decision_comercial(error) from None

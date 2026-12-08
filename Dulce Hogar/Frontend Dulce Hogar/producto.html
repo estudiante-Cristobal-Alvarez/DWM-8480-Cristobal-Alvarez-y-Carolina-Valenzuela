@@ -106,7 +106,7 @@
     <section class="card shadow-sm mt-5 p-4">
 
         <h3 class="text-center mb-3">
-            Productos disponibles en inventario
+            Inventario del producto seleccionado
         </h3>
 
         <div class="text-center mb-3">
@@ -121,7 +121,7 @@
 
         <div id="resultado-inventario" aria-live="polite">
             <p class="text-center text-muted">
-                Presiona el botón para consultar el inventario.
+                Consultando disponibilidad del producto.
             </p>
         </div>
 
@@ -175,14 +175,22 @@
                 Vaciar carrito
             </button>
 
-            <button
-                type="button"
-                class="btn boton-principal w-100"
-                disabled
-                title="Disponible cuando integremos los pedidos"
-            >
-                Finalizar compra (próximamente)
-            </button>
+            <label for="dhMetodoPago" class="form-label">
+    Método de pago simulado
+</label>
+<select id="dhMetodoPago" class="form-select mb-2">
+    <option value="tarjeta">Tarjeta (simulación)</option>
+    <option value="transferencia">Transferencia (simulación)</option>
+</select>
+<button type="button"
+    id="dhFinalizarCompra"
+    class="btn boton-principal w-100">
+    Finalizar compra
+</button>
+<p id="dhEstadoCompra"
+    class="small mt-2 mb-0"
+    role="status"
+    aria-live="polite"></p>
 
         </div>
     </div>
@@ -279,7 +287,7 @@
             </form>
 
             <div class="login-modal-footer">
-                <p>¿No tienes una cuenta? <a href="#">Regístrate</a></p>
+                <p>¿No tienes una cuenta? <a href="index.html?registro=1">Regístrate</a></p>
             </div>
         </div>
     </div>

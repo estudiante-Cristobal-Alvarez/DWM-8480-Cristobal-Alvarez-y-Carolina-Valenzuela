@@ -1,4 +1,4 @@
-﻿.git
+.git
 .gitignore
 __pycache__/
 *.pyc
@@ -16,3 +16,28 @@ respaldos_migracion/
 node_modules/
 .pytest_cache/
 vault.exe
+
+# Exclusiones preventivas EV3
+**/.env
+**/.env.*
+**/*.db
+**/*.db-journal
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.sqlite-journal
+**/*.sqlite3-wal
+**/*.sqlite3-shm
+**/*.sqlite3-journal
+**/*.dump
+**/*.pem
+**/*.key
+**/*.pfx
+**/*.p12
+**/__pycache__
+**/*.pyc
+tests/
+performance/

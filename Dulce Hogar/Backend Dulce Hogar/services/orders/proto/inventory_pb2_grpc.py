@@ -3,7 +3,7 @@
 import grpc
 import warnings
 
-from . import inventory_pb2 as inventory__pb2
+from services.orders.proto import inventory_pb2 as services_dot_orders_dot_proto_dot_inventory__pb2
 
 GRPC_GENERATED_VERSION = '1.85.1'
 GRPC_VERSION = grpc.__version__
@@ -18,7 +18,7 @@ except ImportError:
 if _version_not_supported:
     raise RuntimeError(
         f'The grpc package installed is at version {GRPC_VERSION},'
-        + ' but the generated code in inventory_pb2_grpc.py depends on'
+        + ' but the generated code in services/orders/proto/inventory_pb2_grpc.py depends on'
         + f' grpcio>={GRPC_GENERATED_VERSION}.'
         + f' Please upgrade your grpc module to grpcio>={GRPC_GENERATED_VERSION}'
         + f' or downgrade your generated code using grpcio-tools<={GRPC_VERSION}.'
@@ -37,8 +37,8 @@ class InventoryServiceStub:
         """
         self.CheckStock = channel.unary_unary(
                 '/inventory.InventoryService/CheckStock',
-                request_serializer=inventory__pb2.StockRequest.SerializeToString,
-                response_deserializer=inventory__pb2.StockResponse.FromString,
+                request_serializer=services_dot_orders_dot_proto_dot_inventory__pb2.StockRequest.SerializeToString,
+                response_deserializer=services_dot_orders_dot_proto_dot_inventory__pb2.StockResponse.FromString,
                 _registered_method=True)
 
 
@@ -57,8 +57,8 @@ def add_InventoryServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
             'CheckStock': grpc.unary_unary_rpc_method_handler(
                     servicer.CheckStock,
-                    request_deserializer=inventory__pb2.StockRequest.FromString,
-                    response_serializer=inventory__pb2.StockResponse.SerializeToString,
+                    request_deserializer=services_dot_orders_dot_proto_dot_inventory__pb2.StockRequest.FromString,
+                    response_serializer=services_dot_orders_dot_proto_dot_inventory__pb2.StockResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -87,8 +87,8 @@ class InventoryService:
             request,
             target,
             '/inventory.InventoryService/CheckStock',
-            inventory__pb2.StockRequest.SerializeToString,
-            inventory__pb2.StockResponse.FromString,
+            services_dot_orders_dot_proto_dot_inventory__pb2.StockRequest.SerializeToString,
+            services_dot_orders_dot_proto_dot_inventory__pb2.StockResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -17,5 +17,6 @@ message StockRequest {
 message StockResponse {
   bool disponible = 1;
   string mensaje = 2;
-  float precio_unitario = 3;
+  float precio_unitario = 3 [deprecated = true];
+  optional int64 precio_unitario_exacto = 4;
 }
