@@ -25,6 +25,71 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
 
+
+    let autenticacionEnCurso = false;
+
+    async function solicitarAuth(ruta, cuerpo) {
+        const controlador = new AbortController();
+
+        const temporizador = setTimeout(
+            () => controlador.abort(),
+            15000
+        );
+
+        try {
+            const respuesta = await fetch(
+                `${AUTH_API_URL}/${ruta}`,
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify(cuerpo),
+                    signal: controlador.signal,
+                    cache: "no-store"
+                }
+            );
+
+            let datos = null;
+
+            try {
+                datos = await respuesta.json();
+            } catch (_) {
+                // Una respuesta HTTP puede no contener JSON.
+            }
+
+            return { respuesta, datos };
+        } finally {
+            clearTimeout(temporizador);
+        }
+    }
+
+    function mensajeAuth(estado, registro = false) {
+        switch (estado) {
+            case 401:
+                return "Correo o contraseña incorrectos.";
+            case 403:
+                return "Tu cuenta está desactivada.";
+            case 409:
+                return "Este correo electrónico ya está registrado.";
+            case 422:
+                return "Revisa los datos ingresados.";
+            case 429:
+                return "Demasiados intentos. Inténtalo más tarde.";
+            case 503:
+                return "El servicio de autenticación no está disponible.";
+            default:
+                return registro
+                    ? "No se pudo completar el registro."
+                    : "No se pudo iniciar sesión.";
+        }
+    }
+
+    function correoValido(correo) {
+        return correo.length <= 254 &&
+            /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(correo);
+    }
+
     // CAMBIAR ENTRE LOGIN Y REGISTRO
 
     // Mostrar el formulario de registro
@@ -65,236 +130,182 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // INICIO DE SESIÓN
 
-    loginForm.addEventListener("submit", async (event) => {
+    loginPassword.maxLength = 128;
+    loginPassword.autocomplete = "current-password";
+    loginEmail.autocomplete = "username";
 
-        // Evitar que se recargue la página
+    loginForm.addEventListener("submit", async (event) => {
         event.preventDefault();
 
-        // Obtener los datos escritos por el usuario
-        const correo = loginEmail.value.trim();
+        if (autenticacionEnCurso) return;
+
+        const correo = loginEmail.value.trim().toLowerCase();
         const password = loginPassword.value;
 
-        // Validar que los campos no estén vacíos
-        if (!correo || !password) {
-
-            alert("Por favor, completa todos los campos.");
-
+        if (!correoValido(correo) ||
+            password.length < 1 ||
+            password.length > 128) {
+            alert("Revisa el correo y la contraseña.");
             return;
         }
 
+        const boton = loginForm.querySelector(
+            'button[type="submit"]'
+        );
+
+        autenticacionEnCurso = true;
+        if (boton) boton.disabled = true;
+
         try {
-
-            // Enviar las credenciales a FastAPI
-            const respuesta = await fetch(
-                `${AUTH_API_URL}/login`,
-                {
-                    method: "POST",
-
-                    headers: {
-                        "Content-Type": "application/json"
-                    },
-
-                    body: JSON.stringify({
-                        correo: correo,
-                        password: password
-                    })
-                }
+            const { respuesta, datos } = await solicitarAuth(
+                "login",
+                { correo, password }
             );
 
-            // Convertir la respuesta a JSON
-            const datos = await respuesta.json();
-
-            // Comprobar si ocurrió algún error
-            if (!respuesta.ok) {
-
-                if (respuesta.status === 401) {
-
-                    alert("Correo o contraseña incorrectos.");
-
-                }
-                else if (respuesta.status === 403) {
-
-                    alert("Tu cuenta está desactivada.");
-
-                }
-                else if (respuesta.status === 503) {
-
-                    alert("El servicio de autenticación no está disponible.");
-
-                }
-                else {
-
-                    alert("No se pudo iniciar sesión.");
-
-                }
-
+            if (respuesta.status !== 200) {
+                alert(mensajeAuth(respuesta.status));
                 return;
             }
 
-            // Guardar el token JWT
-            sessionStorage.setItem(
-                "dulceHogarToken",
-                datos.access_token
-            );
+            if (!datos ||
+                typeof datos.access_token !== "string" ||
+                typeof datos.token_type !== "string" ||
+                datos.token_type.toLowerCase() !== "bearer" ||
+                !datos.usuario ||
+                typeof datos.usuario.nombre !== "string" ||
+                !datos.usuario.nombre.trim() ||
+                !Number.isInteger(datos.usuario.id) ||
+                datos.usuario.id <= 0) {
+                alert("Respuesta de autenticación inválida.");
+                return;
+            }
 
-            // Guardar información del usuario
-            sessionStorage.setItem(
-                "dulceHogarUsuario",
-                JSON.stringify(datos.usuario)
-            );
+            if (!guardarSesion(
+                datos.access_token,
+                datos.usuario
+            )) {
+                alert("No se pudo establecer una sesión válida.");
+                return;
+            }
 
-            // Mostrar mensaje de bienvenida
             alert(`¡Bienvenida/o, ${datos.usuario.nombre}!`);
 
-            // Limpiar contraseña
-            loginPassword.value = "";
+            if (loginModal) {
+                loginModal.classList.remove("active");
+                loginModal.setAttribute("aria-hidden", "true");
+            }
 
-            // Cerrar ventana emergente
-            loginModal.classList.remove("active");
-
-            loginModal.setAttribute(
-                "aria-hidden",
-                "true"
-            );
-
-            // Actualizar botón del menú
             if (window.dulceHogarActualizarSesion) {
                 window.dulceHogarActualizarSesion();
             }
-
-        } catch (error) {
-
-            console.error(
-                "Error al conectar con Auth Service:",
-                error
-            );
-
-            alert(
-                "No se pudo conectar con el servidor. " +
-                "Comprueba que Auth Service esté funcionando."
-            );
-
+        } catch (_) {
+            alert("No se pudo conectar con el servidor de autenticación.");
+        } finally {
+            loginPassword.value = "";
+            autenticacionEnCurso = false;
+            if (boton) boton.disabled = false;
         }
-
     });
 
+    // REGISTRO DE USUARIOS
 
     if (registerForm) {
+        const campoNombre = document.getElementById("registerName");
+        const campoCorreo = document.getElementById("registerEmail");
+        const campoPassword = document.getElementById("registerPassword");
+        const campoConfirmacion = document.getElementById(
+            "registerConfirmPassword"
+        );
+
+        campoNombre.minLength = 2;
+        campoNombre.maxLength = 150;
+        campoPassword.minLength = 8;
+        campoPassword.maxLength = 128;
+        campoConfirmacion.maxLength = 128;
+        campoPassword.autocomplete = "new-password";
+        campoConfirmacion.autocomplete = "new-password";
 
         registerForm.addEventListener("submit", async (event) => {
-
-            // Evitar que se recargue la página
             event.preventDefault();
 
-            // Obtener los datos del formulario
-            const nombre = document.getElementById(
-                "registerName"
-            ).value.trim();
+            if (autenticacionEnCurso) return;
 
-            const correo = document.getElementById(
-                "registerEmail"
-            ).value.trim();
+            const nombre = campoNombre.value.trim();
+            const correo = campoCorreo.value.trim().toLowerCase();
+            const password = campoPassword.value;
 
-            const password = document.getElementById(
-                "registerPassword"
-            ).value;
-
-            const confirmarPassword = document.getElementById(
-                "registerConfirmPassword"
-            ).value;
-
-            // Comprobar que las contraseñas coincidan
-            if (password !== confirmarPassword) {
-
-                alert("Las contraseñas no coinciden.");
-
+            if (nombre.length < 2 ||
+                nombre.length > 150 ||
+                !correoValido(correo) ||
+                password.length < 8 ||
+                password.length > 128) {
+                alert("Revisa los datos ingresados.");
                 return;
             }
 
+            if (password !== campoConfirmacion.value) {
+                alert("Las contraseñas no coinciden.");
+                return;
+            }
+
+            const boton = registerForm.querySelector(
+                'button[type="submit"]'
+            );
+
+            autenticacionEnCurso = true;
+            if (boton) boton.disabled = true;
+
             try {
-
-                // Enviar los datos a FastAPI
-                const respuesta = await fetch(
-                    `${AUTH_API_URL}/register`,
-                    {
-                        method: "POST",
-
-                        headers: {
-                            "Content-Type": "application/json"
-                        },
-
-                        body: JSON.stringify({
-                            nombre: nombre,
-                            correo: correo,
-                            password: password
-                        })
-                    }
+                const { respuesta, datos } = await solicitarAuth(
+                    "register",
+                    { nombre, correo, password }
                 );
 
-                // Leer la respuesta del backend
-                const datos = await respuesta.json();
-
-                // Comprobar si ocurrió algún error
-                if (!respuesta.ok) {
-
-                    if (respuesta.status === 409) {
-
-                        alert(
-                            "Este correo electrónico ya está registrado."
-                        );
-
-                    }
-                    else if (respuesta.status === 422) {
-
-                        alert(
-                            "Revisa los datos ingresados."
-                        );
-
-                    }
-                    else {
-
-                        alert(
-                            "No se pudo completar el registro."
-                        );
-
-                    }
-
+                if (respuesta.status !== 201) {
+                    alert(mensajeAuth(respuesta.status, true));
                     return;
                 }
 
-                // Registro exitoso
+                if (!datos || !Number.isInteger(datos.id)) {
+                    alert("No se pudo confirmar la respuesta del registro.");
+                    return;
+                }
+
                 alert(
                     "¡Cuenta creada correctamente! " +
                     "Ahora puedes iniciar sesión."
                 );
 
-                // Limpiar el formulario de registro
                 registerForm.reset();
 
-                // Ocultar formulario de registro
                 registerSection.style.display = "none";
-
-                // Mostrar formulario de login
                 loginSection.style.display = "block";
 
-                // Completar automáticamente el correo
                 loginEmail.value = correo;
-
-            } catch (error) {
-
-                console.error(
-                    "Error al registrar usuario:",
-                    error
-                );
-
-                alert(
-                    "No se pudo conectar con el servidor de autenticación."
-                );
-
+            } catch (_) {
+                alert("No se pudo conectar con el servidor de autenticación.");
+            } finally {
+                campoPassword.value = "";
+                campoConfirmacion.value = "";
+                autenticacionEnCurso = false;
+                if (boton) boton.disabled = false;
             }
-
         });
+    }
 
+    // Abrir el registro desde las otras páginas.
+    if (registerSection &&
+        loginSection &&
+        new URLSearchParams(window.location.search)
+            .get("registro") === "1") {
+
+        loginSection.style.display = "none";
+        registerSection.style.display = "block";
+
+        if (loginModal) {
+            loginModal.classList.add("active");
+            loginModal.setAttribute("aria-hidden", "false");
+        }
     }
 
 });

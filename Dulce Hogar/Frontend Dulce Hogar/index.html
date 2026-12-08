@@ -191,14 +191,22 @@
                 Vaciar carrito
             </button>
 
-            <button
-                type="button"
-                class="btn boton-principal w-100"
-                disabled
-                title="Disponible cuando integremos los pedidos"
-            >
-                Finalizar compra (próximamente)
-            </button>
+            <label for="dhMetodoPago" class="form-label">
+    Método de pago simulado
+</label>
+<select id="dhMetodoPago" class="form-select mb-2">
+    <option value="tarjeta">Tarjeta (simulación)</option>
+    <option value="transferencia">Transferencia (simulación)</option>
+</select>
+<button type="button"
+    id="dhFinalizarCompra"
+    class="btn boton-principal w-100">
+    Finalizar compra
+</button>
+<p id="dhEstadoCompra"
+    class="small mt-2 mb-0"
+    role="status"
+    aria-live="polite"></p>
 
         </div>
     </div>

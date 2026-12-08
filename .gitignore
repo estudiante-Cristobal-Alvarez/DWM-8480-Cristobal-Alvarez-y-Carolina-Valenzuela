@@ -31,3 +31,10 @@ respaldos_migracion/
 
 # Ejecutable local de Vault
 vault.exe
+
+# Proteccion adicional de credenciales y respaldos
+.vault-token
+*.bak
+
+# Archivos temporales de Microsoft Office
+~$*

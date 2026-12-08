@@ -1,89 +1,146 @@
 // Obtener los datos de la sesión actual
-function obtenerSesion() {
+let temporizadorSesion = null;
 
-    const token = sessionStorage.getItem("dulceHogarToken");
+function limpiarSesion() {
+    clearTimeout(temporizadorSesion);
+    temporizadorSesion = null;
 
-    const usuarioGuardado = sessionStorage.getItem("dulceHogarUsuario");
-
-    // Si no existe token o usuario, no hay sesión
-    if (!token || !usuarioGuardado) {
-        return null;
-    }
-
-    try {
-
-        // Obtener información del token JWT
-        const partes = token.split(".");
-
-        if (partes.length !== 3) {
-            cerrarSesion(false);
-            return null;
-        }
-
-        // Decodificar el contenido del token
-        const base64 = partes[1]
-            .replace(/-/g, "+")
-            .replace(/_/g, "/");
-
-        const payload = JSON.parse(atob(base64));
-
-        // Obtener la fecha actual en segundos
-        const ahora = Math.floor(Date.now() / 1000);
-
-        // Comprobar que el token tenga una expiración válida
-        if (
-            typeof payload.exp !== "number" ||
-            payload.exp <= ahora
-        ) {
-
-            cerrarSesion(false);
-            return null;
-
-        }
-
-        // Recuperar los datos del usuario
-        const usuario = JSON.parse(usuarioGuardado);
-
-        if (!usuario || !usuario.nombre) {
-            cerrarSesion(false);
-            return null;
-        }
-
-        return {
-            token: token,
-            usuario: usuario
-        };
-
-    } catch (error) {
-
-        console.error("No se pudo recuperar la sesión:", error);
-
-        cerrarSesion(false);
-
-        return null;
-
-    }
-
+    sessionStorage.removeItem("dulceHogarToken");
+    sessionStorage.removeItem("dulceHogarUsuario");
 }
 
-// Cerrar sesión
+function decodificarJWT(token) {
+    if (typeof token !== "string") {
+        throw new Error("Token inválido");
+    }
+
+    const partes = token.split(".");
+
+    if (partes.length !== 3 ||
+        partes.some(p => !/^[A-Za-z0-9_-]+$/.test(p))) {
+        throw new Error("Formato JWT inválido");
+    }
+
+    let base64 = partes[1]
+        .replace(/-/g, "+")
+        .replace(/_/g, "/");
+
+    base64 += "=".repeat((4 - base64.length % 4) % 4);
+
+    const bytes = Uint8Array.from(
+        atob(base64),
+        caracter => caracter.charCodeAt(0)
+    );
+
+    return JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+    );
+}
+
+function validarSesion(token, usuario) {
+    const payload = decodificarJWT(token);
+    const ahora = Math.floor(Date.now() / 1000);
+
+    if (!Number.isFinite(payload.exp) ||
+        payload.exp <= ahora ||
+        !usuario ||
+        !Number.isInteger(usuario.id) ||
+        usuario.id <= 0 ||
+        typeof usuario.nombre !== "string" ||
+        !usuario.nombre.trim() ||
+        String(payload.sub) !== String(usuario.id) ||
+        payload.correo !== usuario.correo ||
+        payload.rol !== usuario.rol) {
+        throw new Error("Sesión inválida");
+    }
+
+    return payload;
+}
+
+function programarExpiracion(exp) {
+    clearTimeout(temporizadorSesion);
+
+    const demora = Math.max(
+        0,
+        Math.min(exp * 1000 - Date.now(), 2147483647)
+    );
+
+    temporizadorSesion = setTimeout(
+        actualizarMenuUsuario,
+        demora
+    );
+}
+
+function guardarSesion(token, usuario) {
+    try {
+        const payload = validarSesion(token, usuario);
+
+        sessionStorage.setItem("dulceHogarToken", token);
+
+        sessionStorage.setItem(
+            "dulceHogarUsuario",
+            JSON.stringify(usuario)
+        );
+
+        programarExpiracion(payload.exp);
+
+        return true;
+    } catch (_) {
+        try {
+            limpiarSesion();
+        } catch (_) {
+            // El almacenamiento puede estar bloqueado.
+        }
+
+        return false;
+    }
+}
+
+function obtenerSesion() {
+    try {
+        const token = sessionStorage.getItem("dulceHogarToken");
+
+        const usuarioGuardado = sessionStorage.getItem(
+            "dulceHogarUsuario"
+        );
+
+        if (!token || !usuarioGuardado) {
+            limpiarSesion();
+            return null;
+        }
+
+        const usuario = JSON.parse(usuarioGuardado);
+
+        const payload = validarSesion(token, usuario);
+
+        programarExpiracion(payload.exp);
+
+        return { token, usuario };
+    } catch (_) {
+        try {
+            limpiarSesion();
+        } catch (_) {
+            // El almacenamiento puede estar bloqueado.
+        }
+
+        return null;
+    }
+}
 
 function cerrarSesion(mostrarMensaje = true) {
+    try {
+        limpiarSesion();
+    } catch (_) {
+        alert("No se pudo limpiar el almacenamiento de sesión.");
+        return;
+    }
 
-    // Eliminar los datos de autenticación
-    sessionStorage.removeItem("dulceHogarToken");
-
-    sessionStorage.removeItem("dulceHogarUsuario");
-
-    // Actualizar el menú si ya está disponible
     actualizarMenuUsuario();
 
     if (mostrarMensaje) {
         alert("Has cerrado sesión correctamente.");
     }
-
 }
-
 
 // ACTUALIZAR MENÚ DE NAVEGACIÓN
 
@@ -187,3 +244,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
 // Permitir que auth.js actualice el menú después del login
 window.dulceHogarActualizarSesion = actualizarMenuUsuario;
+
+// Revalidar al recuperar el foco de la página.
+window.addEventListener("focus", actualizarMenuUsuario);
+
+document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+        actualizarMenuUsuario();
+    }
+});

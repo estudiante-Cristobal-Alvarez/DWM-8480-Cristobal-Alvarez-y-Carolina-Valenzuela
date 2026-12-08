@@ -24,15 +24,103 @@ PAYMENTS_INTERNAL_SECRET = os.getenv(
 )
 
 
+def verificar_respuesta_http_orders(respuesta):
+    """Traducir errores remotos sin exponer informacion interna."""
+
+    estado = respuesta.status_code
+
+    if estado == 200:
+        return
+
+    if estado == 404:
+        raise HTTPException(
+            status_code=404,
+            detail="Pedido no encontrado"
+        )
+
+    if estado in (409, 503):
+        cabeceras = {}
+        retry_after = respuesta.headers.get("Retry-After")
+
+        if retry_after is not None:
+            valor = retry_after.strip()
+
+            if (
+                valor.isascii()
+                and valor.isdecimal()
+                and len(valor) <= 10
+                and int(valor) <= 2147483647
+            ):
+                cabeceras["Retry-After"] = str(int(valor))
+
+        if estado == 409:
+            detalle = (
+                "Operacion comercial temporalmente en proceso"
+                if cabeceras
+                else "Conflicto comercial con Orders Service"
+            )
+        else:
+            detalle = "Orders Service temporalmente no disponible"
+
+        raise HTTPException(
+            status_code=estado,
+            detail=detalle,
+            headers=cabeceras or None
+        )
+
+    raise HTTPException(
+        status_code=502,
+        detail="Respuesta HTTP inesperada de Orders Service"
+    )
+
+
 def sincronizar_pago_con_orders(
     pedido_id: int,
     estado_pago: str,
-    codigo_transaccion: str | None = None
+    codigo_transaccion: str | None = None,
+    monto_esperado: int | None = None
 ):
     if not PAYMENTS_INTERNAL_SECRET:
         raise HTTPException(
             status_code=503,
             detail="Clave interna de Payments no configurada"
+        )
+
+    if estado_pago not in {"aprobado", "rechazado"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Decision de pago invalida"
+        )
+
+    if (
+        type(pedido_id) is not int
+        or not 1 <= pedido_id <= 2147483647
+        or type(monto_esperado) is not int
+        or not 1 <= monto_esperado <= 2147483647
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Datos locales del pago inconsistentes"
+        )
+
+    if estado_pago == "aprobado":
+        if (
+            not isinstance(codigo_transaccion, str)
+            or not codigo_transaccion.startswith("PAGO-")
+            or not codigo_transaccion[5:].isascii()
+            or not codigo_transaccion[5:].isdecimal()
+            or not 1 <= len(codigo_transaccion[5:]) <= 19
+            or int(codigo_transaccion[5:]) <= 0
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Codigo de transaccion invalido"
+            )
+
+    elif codigo_transaccion is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Codigo incompatible con el rechazo"
         )
 
     try:
@@ -54,16 +142,82 @@ def sincronizar_pago_con_orders(
             detail="No se pudo conectar con Orders Service"
         )
 
-    if respuesta.status_code != 200:
+    verificar_respuesta_http_orders(respuesta)
+
+    try:
+        resultado = respuesta.json()
+
+    except ValueError:
         raise HTTPException(
             status_code=502,
-            detail=(
-                "Orders Service rechazó la actualización "
-                f"del pago. Código HTTP: {respuesta.status_code}"
-            )
+            detail="Respuesta JSON invalida de Orders Service"
         )
 
-    return respuesta.json()
+    if (
+        not isinstance(resultado, dict)
+        or not isinstance(resultado.get("mensaje"), str)
+        or not resultado["mensaje"].strip()
+        or not isinstance(resultado.get("pedido"), dict)
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Estructura de sincronizacion invalida"
+        )
+
+    pedido = resultado["pedido"]
+
+    campos = {
+        "id",
+        "cliente_id",
+        "estado",
+        "total",
+        "estado_pago",
+        "codigo_transaccion"
+    }
+
+    if not campos.issubset(pedido):
+        raise HTTPException(
+            status_code=502,
+            detail="Respuesta de sincronizacion incompleta"
+        )
+
+    if (
+        type(pedido["id"]) is not int
+        or pedido["id"] != pedido_id
+        or type(pedido["cliente_id"]) is not int
+        or not 1 <= pedido["cliente_id"] <= 2147483647
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Identificadores de sincronizacion invalidos"
+        )
+
+    if (
+        type(pedido["total"]) is not int
+        or pedido["total"] != monto_esperado
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Monto de sincronizacion inconsistente"
+        )
+
+    estado_esperado = (
+        "confirmado"
+        if estado_pago == "aprobado"
+        else "cancelado"
+    )
+
+    if (
+        pedido["estado"] != estado_esperado
+        or pedido["estado_pago"] != estado_pago
+        or pedido["codigo_transaccion"] != codigo_transaccion
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Decision comercial remota inconsistente"
+        )
+
+    return resultado
 
 
 app = FastAPI(
@@ -86,13 +240,15 @@ def obtener_db():
 
 # Datos para registrar un pago
 class PagoCrear(BaseModel):
-    pedido_id: int = Field(gt=0)
+    model_config = ConfigDict(extra="forbid")
+    pedido_id: int = Field(gt=0, le=2147483647, strict=True)
     metodo_pago: Literal["transferencia", "tarjeta"]
 
 
 
 # Datos para actualizar el estado de un pago
 class PagoEstado(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     estado: Literal["aprobado", "rechazado"]
 
 
@@ -199,7 +355,7 @@ def crear_pago(
     # Consultar el pedido en Orders Service
     try:
         respuesta = httpx.get(
-            f"{ORDERS_URL}/orders/{datos.pedido_id}",
+            f"{ORDERS_URL}/orders/{datos.pedido_id}/payment-eligibility",
             headers={
                 "X-Orders-Secret": ORDERS_INTERNAL_SECRET
             },
@@ -211,29 +367,114 @@ def crear_pago(
             detail="No se pudo conectar con Orders Service"
         )
 
-    if respuesta.status_code == 404:
-        raise HTTPException(
-            status_code=404,
-            detail="Pedido no encontrado"
-        )
+    verificar_respuesta_http_orders(respuesta)
 
-    if respuesta.status_code != 200:
+    # Validar la respuesta de Orders antes de persistir el pago
+    try:
+        pedido = respuesta.json()
+    except ValueError:
         raise HTTPException(
             status_code=502,
-            detail="Error al consultar Orders Service"
+            detail="Respuesta JSON invalida de Orders Service"
         )
 
-    pedido = respuesta.json()
+    if not isinstance(pedido, dict):
+        raise HTTPException(
+            status_code=502,
+            detail="Estructura de pedido invalida"
+        )
 
-    # Verificar que el método de pago coincida con el pedido
-    if datos.metodo_pago.lower() != pedido["metodo_pago"].lower():
+    campos_obligatorios = {
+        "id",
+        "total",
+        "metodo_pago",
+        "estado",
+        "estado_pago",
+        "codigo_transaccion"
+    }
+
+    if not campos_obligatorios.issubset(pedido):
+        raise HTTPException(
+            status_code=502,
+            detail="Respuesta de pedido incompleta"
+        )
+
+    pedido_id_remoto = pedido["id"]
+
+    if (
+        type(pedido_id_remoto) is not int
+        or pedido_id_remoto <= 0
+        or pedido_id_remoto > 2147483647
+        or pedido_id_remoto != datos.pedido_id
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Identificador de pedido inconsistente"
+        )
+
+    monto = pedido["total"]
+
+    if type(monto) is not int or not 1 <= monto <= 2147483647:
+        raise HTTPException(
+            status_code=502,
+            detail="Monto de pedido invalido"
+        )
+
+    metodo_remoto = pedido["metodo_pago"]
+
+    if (
+        not isinstance(metodo_remoto, str)
+        or metodo_remoto not in {"tarjeta", "transferencia"}
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Metodo de pago remoto invalido"
+        )
+
+    if datos.metodo_pago != metodo_remoto:
         raise HTTPException(
             status_code=400,
-            detail="El método de pago no coincide con el registrado en el pedido"
-            )
+            detail="El metodo de pago no coincide con el pedido"
+        )
 
-    # Utilizar el total calculado por Orders
-    monto = pedido["total"]
+    estado_pedido = pedido["estado"]
+    estado_pago = pedido["estado_pago"]
+    codigo_transaccion = pedido["codigo_transaccion"]
+
+    if (
+        not isinstance(estado_pedido, str)
+        or not isinstance(estado_pago, str)
+        or (
+            codigo_transaccion is not None
+            and not isinstance(codigo_transaccion, str)
+        )
+    ):
+        raise HTTPException(
+            status_code=502,
+            detail="Datos comerciales de pedido invalidos"
+        )
+
+    if (
+        estado_pedido != "pendiente"
+        or estado_pago != "pendiente"
+        or codigo_transaccion is not None
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="El pedido no admite la creacion de un pago"
+        )
+
+    if type(pedido.get("elegible_pago")) is not bool:
+        raise HTTPException(
+            status_code=502,
+            detail="Elegibilidad comercial no verificable"
+        )
+
+    if pedido["elegible_pago"] is not True:
+        raise HTTPException(
+            status_code=409,
+            detail="El pedido no es elegible para pago"
+        )
 
     # Crear un pago simulado
     nuevo_pago = Pago(
@@ -269,9 +510,24 @@ def actualizar_estado_pago(
     db: Session = Depends(obtener_db),
     _: None = Depends(verificar_payments_interno)
 ):
-    pago = db.query(Pago).filter(
-        Pago.id == payment_id
-    ).first()
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        pago = db.query(Pago).filter(
+            Pago.id == payment_id
+        ).first()
+
+    except SQLAlchemyError:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el pago. Reintente la operacion.",
+            headers={"Retry-After": "2"}
+        ) from None
 
     if pago is None:
         raise HTTPException(
@@ -279,42 +535,138 @@ def actualizar_estado_pago(
             detail="Pago no encontrado"
         )
 
-    if pago.estado != "pendiente":
+    if pago.estado not in {
+        "pendiente",
+        "aprobado",
+        "rechazado"
+    }:
         raise HTTPException(
             status_code=409,
-            detail="Solo se pueden modificar pagos pendientes"
+            detail="Estado local del pago inconsistente"
         )
 
-    
-    # Referencia interna del pago simulado
+    if (
+        pago.estado != "pendiente"
+        and pago.estado != datos.estado
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="El pago tiene una decision terminal incompatible"
+        )
+
+    # Conservar la identidad antes de finalizar
+    # la transaccion local de lectura.
+    identidad = (
+        pago.id,
+        pago.pedido_id,
+        pago.monto,
+        pago.metodo_pago
+    )
+
+    estado_solicitado = datos.estado
+
     codigo_transaccion = (
-        f"PAGO-{pago.id}"
-        if datos.estado == "aprobado"
+        f"PAGO-{identidad[0]}"
+        if estado_solicitado == "aprobado"
         else None
     )
 
-    # Actualizar primero Orders Service
+    try:
+        db.rollback()
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No se pudo preparar la operacion de pago. "
+                "Reintente la misma decision comercial."
+            ),
+            headers={"Retry-After": "2"}
+        ) from None
+
+    # Orders es responsable de reconocer decisiones
+    # comerciales previamente completadas.
     sincronizar_pago_con_orders(
-        pedido_id=pago.pedido_id,
-        estado_pago=datos.estado,
-        codigo_transaccion=codigo_transaccion
+        pedido_id=identidad[1],
+        estado_pago=estado_solicitado,
+        codigo_transaccion=codigo_transaccion,
+        monto_esperado=identidad[2]
     )
 
-    # Guardar el nuevo estado en Payments Service
-    pago.estado = datos.estado
+    def respuesta_confirmada(registro):
+        if registro is None:
+            return None
 
-    try:
-        db.commit()
-        db.refresh(pago)
-    except Exception:
-        db.rollback()
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                "Orders fue actualizado, pero no se pudo "
-                "guardar el estado en Payments. "
-                "Se requiere reconciliación."
-            )
+        identidad_actual = (
+            registro.id,
+            registro.pedido_id,
+            registro.monto,
+            registro.metodo_pago
         )
 
-    return pago
+        if (
+            identidad_actual != identidad
+            or registro.estado != estado_solicitado
+        ):
+            return None
+
+        return PagoRespuesta(
+            id=registro.id,
+            pedido_id=registro.pedido_id,
+            monto=registro.monto,
+            metodo_pago=registro.metodo_pago,
+            estado=registro.estado
+        )
+
+    try:
+        # Actualizacion condicional: nunca sobrescribir
+        # una decision terminal incompatible.
+        cantidad = db.query(Pago).filter(
+            Pago.id == identidad[0],
+            Pago.pedido_id == identidad[1],
+            Pago.monto == identidad[2],
+            Pago.metodo_pago == identidad[3],
+            Pago.estado == "pendiente"
+        ).update(
+            {Pago.estado: estado_solicitado},
+            synchronize_session=False
+        )
+
+        if cantidad not in (0, 1):
+            raise RuntimeError(
+                "Cantidad de pagos actualizados inconsistente"
+            )
+
+        db.commit()
+
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+    # Una sesion independiente permite verificar el
+    # resultado persistido incluso si commit fallo
+    # despues de confirmar la transaccion.
+    try:
+        with SessionLocal() as verificacion:
+            registro = verificacion.query(Pago).filter(
+                Pago.id == identidad[0]
+            ).first()
+
+            resultado = respuesta_confirmada(registro)
+
+            if resultado is not None:
+                return resultado
+
+    except Exception:
+        pass
+
+    raise HTTPException(
+        status_code=503,
+        detail=(
+            "No se pudo confirmar la persistencia del pago. "
+            "Reintente la misma decision comercial."
+        ),
+        headers={"Retry-After": "2"}
+    )

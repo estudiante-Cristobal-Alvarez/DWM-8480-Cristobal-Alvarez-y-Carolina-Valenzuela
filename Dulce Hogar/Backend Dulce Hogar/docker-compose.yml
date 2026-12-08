@@ -1,35 +1,56 @@
 services:
   frontend:
+    healthcheck:
+      test: ["CMD","wget","-q","-O","/dev/null","-T","5","http://127.0.0.1/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     build:
       context: "../Frontend Dulce Hogar"
       dockerfile: Dockerfile
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     depends_on:
       - gateway
 
   auth:
+    healthcheck:
+      test: ["CMD","python","-B","-c","import urllib.request; r=urllib.request.urlopen(\u0027http://127.0.0.1:8001/health\u0027,timeout=5); assert r.status==200"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     build: .
     command: python -m uvicorn services.auth.main:app --host 0.0.0.0 --port 8001
     ports:
-      - "8101:8001"
+      - "127.0.0.1:8101:8001"
     environment:
       VAULT_ADDR: http://host.docker.internal:8200
-      VAULT_TOKEN: ${VAULT_TOKEN:?VAULT_TOKEN no configurado}
+      VAULT_TOKEN: ${VAULT_AUTH_TOKEN:?VAULT_AUTH_TOKEN requerido}
     volumes:
       - ./services/auth/auth.db:/app/services/auth/auth.db
 
   gateway:
+    healthcheck:
+      test: ["CMD","python","-B","-c","import json,urllib.request; q=urllib.request.Request(\u0027http://127.0.0.1:8000/graphql\u0027,data=json.dumps(dict(query=\u0027{ __typename }\u0027)).encode(),headers={\u0027Content-Type\u0027:\u0027application/json\u0027},method=\u0027POST\u0027); r=urllib.request.urlopen(q,timeout=5); d=json.load(r); assert r.status==200 and d.get(\u0027data\u0027,{}).get(\u0027__typename\u0027)==\u0027Query\u0027 and not d.get(\u0027errors\u0027)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     build: .
     command: python -m uvicorn services.gateway.main:app --host 0.0.0.0 --port 8000
     ports:
-      - "8100:8000"
+      - "127.0.0.1:8100:8000"
     environment:
+      INVENTORY_INTERNAL_SECRET: ${INVENTORY_INTERNAL_SECRET:?INVENTORY_INTERNAL_SECRET requerida}
       VAULT_ADDR: http://host.docker.internal:8200
-      VAULT_TOKEN: ${VAULT_TOKEN:?VAULT_TOKEN no configurado}
+      VAULT_TOKEN: ${VAULT_GATEWAY_TOKEN:?VAULT_GATEWAY_TOKEN requerido}
       ORDERS_URL: http://orders:9002
       INVENTORY_URL: http://inventory:9001
       CLIENTS_URL: http://clients:9003
+      PAYMENTS_URL: http://payments:9004
+      PAYMENTS_INTERNAL_SECRET: ${PAYMENTS_INTERNAL_SECRET:?PAYMENTS_INTERNAL_SECRET no configurado}
       ORDERS_INTERNAL_SECRET: ${ORDERS_INTERNAL_SECRET:?ORDERS_INTERNAL_SECRET no configurado}
       CLIENTS_INTERNAL_SECRET: ${CLIENTS_INTERNAL_SECRET:?CLIENTS_INTERNAL_SECRET no configurado}
     depends_on:
@@ -37,26 +58,43 @@ services:
       - inventory
       - orders
       - clients
+      - payments
 
   inventory:
+    healthcheck:
+      test: ["CMD","python","-B","-c","import urllib.request; r=urllib.request.urlopen(\u0027http://127.0.0.1:9001/health\u0027,timeout=5); assert r.status==200"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    environment:
+      INVENTORY_INTERNAL_SECRET: ${INVENTORY_INTERNAL_SECRET:?INVENTORY_INTERNAL_SECRET requerida}
     build: .
     command: sh services/inventory/start.sh
     ports:
-      - "9101:9001"
+      - "127.0.0.1:9101:9001"
     volumes:
       - ./services/inventory/inventory.db:/app/services/inventory/inventory.db
 
   orders:
+    healthcheck:
+      test: ["CMD","python","-B","-c","import urllib.request; r=urllib.request.urlopen(\u0027http://127.0.0.1:9002/health\u0027,timeout=5); assert r.status==200"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     build: .
     command: python -m uvicorn services.orders.main:app --host 0.0.0.0 --port 9002
     ports:
-    - "9102:9002"
+    - "127.0.0.1:9102:9002"
     environment:
+      INVENTORY_INTERNAL_SECRET: ${INVENTORY_INTERNAL_SECRET:?INVENTORY_INTERNAL_SECRET requerida}
       CLIENTS_URL: http://clients:9003
       CLIENTS_INTERNAL_SECRET: ${CLIENTS_INTERNAL_SECRET:?CLIENTS_INTERNAL_SECRET no configurado}
       ORDERS_INTERNAL_SECRET: ${ORDERS_INTERNAL_SECRET:?ORDERS_INTERNAL_SECRET no configurado}
       PAYMENTS_INTERNAL_SECRET: ${PAYMENTS_INTERNAL_SECRET:?PAYMENTS_INTERNAL_SECRET no configurado}
       GRPC_INVENTORY_URL: inventory:50051
+      INVENTORY_URL: http://inventory:9001
       DATABASE_URL: postgresql+psycopg://dulcehogar:${POSTGRES_PASSWORD}@postgres:5432/dulcehogar_orders
     volumes:
     - ./services/orders/orders.db:/app/services/orders/orders.db
@@ -65,20 +103,32 @@ services:
         condition: service_healthy
 
   clients:
+    healthcheck:
+      test: ["CMD","python","-B","-c","import urllib.request; r=urllib.request.urlopen(\u0027http://127.0.0.1:9003/health\u0027,timeout=5); assert r.status==200"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     build: .
     command: python -m uvicorn services.clients.main:app --host 0.0.0.0 --port 9003
     ports:
-      - "9103:9003"
+      - "127.0.0.1:9103:9003"
     environment:
       CLIENTS_INTERNAL_SECRET: ${CLIENTS_INTERNAL_SECRET:?CLIENTS_INTERNAL_SECRET no configurado}
     volumes:
       - ./services/clients/clients.db:/app/services/clients/clients.db
 
   payments:
+    healthcheck:
+      test: ["CMD","python","-B","-c","import urllib.request; r=urllib.request.urlopen(\u0027http://127.0.0.1:9004/health\u0027,timeout=5); assert r.status==200"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     build: .
     command: python -m uvicorn services.payments.main:app --host 0.0.0.0 --port 9004
     ports:
-      - "9104:9004"
+      - "127.0.0.1:9104:9004"
     environment:
       ORDERS_URL: http://orders:9002
       ORDERS_INTERNAL_SECRET: ${ORDERS_INTERNAL_SECRET:?ORDERS_INTERNAL_SECRET no configurado}
